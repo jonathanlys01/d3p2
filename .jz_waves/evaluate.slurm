@@ -57,7 +57,8 @@ while read -r TASK FAMILY K GROUP_SIZE; do
     continue
   fi
   # Re-evaluation replaces the previous metrics rather than mixing old and new files. Open-ended tasks keep their
-  # features: open_eval recomputes those older than their result file and the reference set only if it is missing.
+  # features: open_eval recomputes those older than their result file, and the reference set only if it is missing or
+  # has no Jina embeddings.
   if [[ "${FAMILY}" != "open" ]]; then
     rm -rf "${EVAL_OUTPUT_ROOT}"
   fi

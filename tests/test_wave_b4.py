@@ -259,6 +259,34 @@ def test_self_cosine_is_the_mean_off_diagonal_similarity():
     assert open_fronts.self_cosine(e[:1]) == 0.0
 
 
+def test_centred_self_cosine_removes_a_shared_direction():
+    # Two pairs of texts around one dominant direction: raw cosines are all near 1, so raw self-cosine ranks the tight
+    # pair barely below the loose one; after subtracting the shared centre the loose pair is clearly more diverse.
+    centre = np.array([1.0, 0.0, 0.0])
+    tight = np.array([[1.0, 0.01, 0.0], [1.0, 0.0, 0.01]])
+    loose = np.array([[1.0, 0.05, 0.0], [1.0, -0.05, 0.0]])
+    tight /= np.linalg.norm(tight, axis=1, keepdims=True)
+    loose /= np.linalg.norm(loose, axis=1, keepdims=True)
+    assert open_fronts.self_cosine(tight) > 0.99 and open_fronts.self_cosine(loose) > 0.99
+    assert open_fronts.centred_self_cosine(tight, centre) == pytest.approx(0.0, abs=1e-3)
+    assert open_fronts.centred_self_cosine(loose, centre) == pytest.approx(-1.0, abs=2e-3)
+
+
+def test_fronts_skip_a_task_whose_reference_has_no_jina_embeddings(tmp_path):
+    from dataclasses import replace
+
+    from d5p4.waves.spec import independent
+
+    runs = [independent(replace(b4.MDLM_OWT, n_groups=2, group_size=2), 1.0)]
+    _fake_open_root(tmp_path, runs)
+    path = tmp_path / "eval" / runs[0].task.name / REFERENCE_DIR / FEATURES
+    stored = dict(np.load(path))
+    del stored["jina"]
+    np.savez(path, **stored)
+    data, records = open_fronts.load_task(runs, tmp_path)
+    assert data is None and records == []
+
+
 def test_holm_and_bootstrap_p():
     assert open_fronts.holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
     assert open_fronts.bootstrap_p(np.array([1.0, 2.0, 3.0, 4.0])) == pytest.approx(0.25)
@@ -266,13 +294,25 @@ def test_holm_and_bootstrap_p():
 
 
 def _fake_open_root(root: Path, runs, n_prompts=12, dim=8):
-    """Result files and features for `runs`: D5P4 sets are more diverse, every method has the same perplexity."""
+    """Result files and features for `runs`: D5P4 sets are more diverse, every method has the same perplexity.
+
+    Jina embeddings share one dominant direction, as real long texts do, plus a direction per prompt and noise.
+    """
     rng = np.random.default_rng(0)
+    shared = np.array([3.0, 0, 0, 0])
+    prompt_directions = rng.normal(size=(n_prompts, 4))
     reference = rng.normal(size=(150, dim)).astype(np.float32)
     ref_dir = root / "eval" / runs[0].task.name / REFERENCE_DIR
     ref_dir.mkdir(parents=True)
+    ref_jina = shared + rng.normal(size=(150, 4))
+    ref_jina /= np.linalg.norm(ref_jina, axis=1, keepdims=True)
     np.savez(
-        ref_dir / FEATURES, nll=np.full(150, 3.0), entropy=np.full(150, 5.0), tokens=np.full(150, 900), mauve=reference
+        ref_dir / FEATURES,
+        nll=np.full(150, 3.0),
+        entropy=np.full(150, 5.0),
+        tokens=np.full(150, 900),
+        mauve=reference,
+        jina=ref_jina.astype(np.float32),
     )
     for run in runs:
         k = run.task.k
@@ -284,7 +324,8 @@ def _fake_open_root(root: Path, runs, n_prompts=12, dim=8):
         (out / DONE_MARKER).write_text("{}")
         n = n_prompts * per_prompt
         spread = 1.0 if run.tag.startswith("d5p4") else 0.2
-        jina = rng.normal(size=(n, 4)) * spread + np.array([1.0, 0, 0, 0])
+        prompts = np.repeat(np.arange(n_prompts), per_prompt)
+        jina = shared + prompt_directions[prompts] + rng.normal(size=(n, 4)) * spread
         jina /= np.linalg.norm(jina, axis=1, keepdims=True)
         feature_dir = root / "eval" / run.task.name / run.tag
         feature_dir.mkdir(parents=True)
@@ -295,7 +336,7 @@ def _fake_open_root(root: Path, runs, n_prompts=12, dim=8):
             tokens=np.full(n, 900),
             mauve=rng.normal(size=(n, dim)).astype(np.float32),
             jina=jina.astype(np.float32),
-            prompt=np.repeat(np.arange(n_prompts), per_prompt),
+            prompt=prompts,
             slot=np.tile(np.arange(per_prompt), n_prompts),
         )
 
@@ -336,6 +377,7 @@ def test_fronts_command_writes_open_summaries_and_comparisons(tmp_path, monkeypa
     by_tag = {p["tag"]: p for p in points}
     assert float(by_tag["ind_t1"]["self_cos_minus_ref"]) == 0.0
     assert float(by_tag["d5p4_w10_t1"]["self_cos"]) < float(by_tag["dbs_a10_t1"]["self_cos"])
+    assert float(by_tag["d5p4_w10_t1"]["self_cos_raw"]) < float(by_tag["dbs_a10_t1"]["self_cos_raw"])
     assert 0.0 < float(by_tag["d5p4_w10_t1"]["mauve"]) <= 1.0
     per_prompt = list(csv.DictReader((tmp_path / "fronts" / "open_per_prompt.csv").open()))
     assert len(per_prompt) == len(runs) * 12

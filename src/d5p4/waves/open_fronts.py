@@ -8,7 +8,9 @@ self-cosine as exact expectations over k-subsets (pool means), Self-BLEU average
 into N / k sets, and MAUVE on its first k texts (the same number of texts as every other point).
 
 Per point (one knob value of one method, seeds pooled): GPT-2 Large perplexity (exp of the mean per-text NLL),
-self-cosine (mean pairwise Jina cosine within a set), Self-BLEU within a set, unigram token entropy, and MAUVE / MAUVE*
+self-cosine (mean pairwise Jina cosine within a set, after subtracting the mean Jina embedding of the held-out reference
+continuations and renormalizing), the raw self-cosine without that centring (`self_cos_raw`), Self-BLEU within a set,
+unigram token entropy, and MAUVE / MAUVE*
 of all its texts against the held-out reference continuations, each with a 95% bootstrap interval and its paired
 difference to independent sampling at T = 1.
 
@@ -18,6 +20,11 @@ along the front (the maximum is recomputed in every bootstrap replicate). `compa
 kernel) against every other front on these statistics: the paired difference, its 95% interval, a two-sided bootstrap
 p-value, and Holm's adjustment over all comparisons of the task. The grid is fixed in the wave definition, so nothing
 is selected on the prompts that are reported.
+
+Why the centring: mean-pooled Jina embeddings of ~1,000-token texts share one dominant direction (B4: the mean
+embedding has norm 0.998 and texts from different prompts have cosine 0.996), so raw self-cosine is squeezed into
+0.986-0.998 and ranks sets by how close they lie to that direction rather than by how different they are from each
+other. Subtracting a fixed centre taken from human text, the same for every method, removes that direction.
 """
 
 from __future__ import annotations
@@ -41,7 +48,7 @@ from d5p4.waves.spec import Run
 
 REFERENCE_TAG = "ind_t1"
 FOCUS_FRONT = "d5p4"
-METRICS = ("nll", "self_cos", "self_bleu", "entropy")
+METRICS = ("nll", "self_cos", "self_cos_raw", "self_bleu", "entropy")
 PLANES = {"cos": "self_cos", "bleu": "self_bleu"}
 BOOTSTRAP_SAMPLES = 2000
 MAUVE_BOOTSTRAP_SAMPLES = 100
@@ -64,6 +71,13 @@ def self_cosine(embeddings: np.ndarray) -> float:
         return 0.0
     gram = embeddings @ embeddings.T
     return float((gram.sum() - np.trace(gram)) / (n * (n - 1)))
+
+
+def centred_self_cosine(embeddings: np.ndarray, centre: np.ndarray) -> float:
+    """Self-cosine of the embeddings after subtracting `centre` and renormalizing each row."""
+    centred = embeddings.astype(np.float64) - centre
+    centred /= np.maximum(np.linalg.norm(centred, axis=1, keepdims=True), 1e-12)
+    return self_cosine(centred)
 
 
 def prompt_sets(
@@ -89,6 +103,7 @@ def run_prompt_records(
     run: Run,
     features: dict[str, np.ndarray],
     texts: list[str],
+    centre: np.ndarray,
     seed: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[int, np.ndarray]]:
     """Per-prompt metrics of one run, and per prompt the MAUVE feature rows of the texts MAUVE uses."""
@@ -108,7 +123,8 @@ def run_prompt_records(
                 "run": run.tag,
                 "prompt": int(prompt),
                 "nll": float(features["nll"][index].mean()),
-                "self_cos": self_cosine(features["jina"][index]),
+                "self_cos": centred_self_cosine(features["jina"][index], centre),
+                "self_cos_raw": self_cosine(features["jina"][index]),
                 "self_bleu": float(np.mean([_compute_self_bleu_impl([texts[index[i]] for i in s]) for s in sets])),
                 "entropy": float(features["entropy"][index].mean()),
             },
@@ -134,6 +150,13 @@ def load_task(runs: list[Run], root: Path) -> tuple[TaskData | None, list[dict[s
     eval_dir = root / "eval" / task.name
     reference_path = eval_dir / REFERENCE_DIR / FEATURES
     records: list[dict[str, Any]] = []
+    if not reference_path.exists():
+        return None, records
+    reference = dict(np.load(reference_path))
+    if "jina" not in reference:
+        print(f"{task.name}: the reference features have no Jina embeddings; rerun d5p4.waves.open_eval")
+        return None, records
+    centre = reference["jina"].astype(np.float64).mean(axis=0)
     mauve: dict[str, dict[int, list[np.ndarray]]] = {}
     params: dict[str, float | None] = {}
     for run in runs:
@@ -143,12 +166,12 @@ def load_task(runs: list[Run], root: Path) -> tuple[TaskData | None, list[dict[s
             continue
         texts, _, _ = flatten_run(json.loads(Path(result).read_text()))
         features = dict(np.load(feature_path))
-        run_records, rows = run_prompt_records(run, features, texts)
+        run_records, rows = run_prompt_records(run, features, texts, centre)
         records.extend(run_records)
         params[base_tag(run.tag)] = run_param(run)
         for prompt, feats in rows.items():
             mauve.setdefault(base_tag(run.tag), {}).setdefault(prompt, []).append(feats)
-    if not records or not reference_path.exists():
+    if not records:
         return None, records
     points = sorted({r["tag"] for r in records})
     by_point: dict[str, dict[int, list[dict[str, Any]]]] = {}
@@ -158,7 +181,6 @@ def load_task(runs: list[Run], root: Path) -> tuple[TaskData | None, list[dict[s
     metrics = {
         m: np.array([[np.mean([r[m] for r in by_point[p][q]]) for q in prompts] for p in points]) for m in METRICS
     }
-    reference = dict(np.load(reference_path))
     data = TaskData(
         task=task.name,
         points=points,
@@ -296,7 +318,7 @@ def _point_rows(
             "perplexity_lo": float(np.exp(nll_lo)),
             "perplexity_hi": float(np.exp(nll_hi)),
         }
-        for m in ("self_cos", "self_bleu", "entropy"):
+        for m in ("self_cos", "self_cos_raw", "self_bleu", "entropy"):
             row[m] = float(means[m][i])
             row[f"{m}_lo"], row[f"{m}_hi"] = _interval(boots[m][i])
         for name, table in tables.items():

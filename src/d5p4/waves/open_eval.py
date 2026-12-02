@@ -8,7 +8,8 @@ For every generated continuation, and once per task for the held-out reference c
   that can still have a low perplexity;
 - `mauve`: the MAUVE feature of Pillutla et al. (2021), the final-layer GPT-2 Large hidden state of the last token,
   taken from the same forward pass;
-- `jina`: the L2-normalized Jina v2 embedding used for self-cosine in the paper.
+- `jina`: the L2-normalized Jina v2 embedding used for self-cosine in the paper; the reference set's mean embedding is
+  the centre that `d5p4.waves.open_fronts` subtracts before computing self-cosine.
 
 Outputs: `ROOT/eval/<task>/<tag>/open_features.npz` with `prompt`, `slot`, the arrays above, and a `metrics.json`
 with point means for `summary.csv`; the reference set goes to `ROOT/eval/<task>/_reference/open_features.npz`.
@@ -173,12 +174,17 @@ def evaluate_task(runs: list[Run], root: Path, batch_size: int, device: str) -> 
     embedder = JinaEmbedder(config.cos_model_id, config.cache_dir)
 
     reference = eval_dir / REFERENCE_DIR / FEATURES
-    if not reference.exists():
+    stored = dict(np.load(reference)) if reference.exists() else {}
+    if "jina" not in stored:  # reference features written before the centring only have the GPT-2 features
         texts = reference_texts(config)
         print(f"{task.name}: featurizing {len(texts)} reference continuations")
+        if "nll" not in stored:
+            stored.update(scorer.score(texts, batch_size))
+        assert len(stored["nll"]) == len(texts), "stored reference features do not match the reference texts"
+        stored["jina"] = embedder.embed(texts)
         reference.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(reference, **scorer.score(texts, batch_size))
-        _write_metrics(reference.parent, REFERENCE_DIR, dict(np.load(reference)))
+        np.savez(reference, **stored)
+        _write_metrics(reference.parent, REFERENCE_DIR, stored)
 
     for run, path in done:
         output = eval_dir / run.tag / FEATURES
