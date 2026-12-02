@@ -287,6 +287,18 @@ def test_fronts_skip_a_task_whose_reference_has_no_jina_embeddings(tmp_path):
     assert data is None and records == []
 
 
+def test_mauve_half_samples_never_repeat_a_prompt_and_replicates_are_centred():
+    halves = open_fronts.half_samples(np.random.default_rng(0), 11, 50)
+    assert halves.shape == (50, 5)
+    assert all(len(set(row)) == len(row) for row in halves.tolist())
+    assert len({tuple(row) for row in halves.tolist()}) > 1
+    table = np.array([[0.8, 0.6, 0.7, 0.5], [0.5, 0.2, 0.4, 0.3]])
+    centred = open_fronts.centre_replicates(table)
+    assert centred[:, 1:].mean(axis=1) == pytest.approx(table[:, 0])
+    assert np.diff(centred[:, 1:], axis=1) == pytest.approx(np.diff(table[:, 1:], axis=1))
+    assert centred[:, 0] == pytest.approx(table[:, 0])
+
+
 def test_holm_and_bootstrap_p():
     assert open_fronts.holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
     assert open_fronts.bootstrap_p(np.array([1.0, 2.0, 3.0, 4.0])) == pytest.approx(0.25)
@@ -379,6 +391,8 @@ def test_fronts_command_writes_open_summaries_and_comparisons(tmp_path, monkeypa
     assert float(by_tag["d5p4_w10_t1"]["self_cos"]) < float(by_tag["dbs_a10_t1"]["self_cos"])
     assert float(by_tag["d5p4_w10_t1"]["self_cos_raw"]) < float(by_tag["dbs_a10_t1"]["self_cos_raw"])
     assert 0.0 < float(by_tag["d5p4_w10_t1"]["mauve"]) <= 1.0
+    for point in points[:-1]:
+        assert float(point["mauve_lo"]) <= float(point["mauve"]) <= float(point["mauve_hi"])
     per_prompt = list(csv.DictReader((tmp_path / "fronts" / "open_per_prompt.csv").open()))
     assert len(per_prompt) == len(runs) * 12
 

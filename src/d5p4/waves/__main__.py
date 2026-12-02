@@ -316,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     p = add("summarize", root=True)
     p.add_argument("--output", type=Path, default=None)
     p = add("fronts", root=True)
-    p.add_argument("--mauve-samples", type=int, default=100, help="Bootstrap samples for MAUVE (open tasks).")
+    p.add_argument("--mauve-samples", type=int, default=100, help="Half-sample replicates for MAUVE (open tasks).")
     args = parser.parse_args(argv)
     # Generation runs from the repository root, so relative paths must not depend on the caller's cwd.
     for name in ("root", "config", "cache_dir", "output"):

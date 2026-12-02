@@ -21,6 +21,14 @@ kernel) against every other front on these statistics: the paired difference, it
 p-value, and Holm's adjustment over all comparisons of the task. The grid is fixed in the wave definition, so nothing
 is selected on the prompts that are reported.
 
+MAUVE is not resampled with replacement: a prompt drawn twice puts the same texts twice into the generated set, which
+lowers MAUVE (on B4 every point estimate fell above its own percentile interval). Its replicates are random halves of
+the prompts drawn without replacement, the same halves for every point so that differences stay paired. For a mean, the
+variance over half-samples of n is (sigma^2 / (n/2)) (1 - 1/2) = sigma^2 / n, the variance of the estimate on all n
+prompts, so the spread of the half-sample values estimates the spread of the full-sample MAUVE. MAUVE on fewer texts is
+biased, so each point's replicates are shifted to have the full-sample value as their mean before intervals, front
+maxima, differences and p-values are taken from them.
+
 Why the centring: mean-pooled Jina embeddings of ~1,000-token texts share one dominant direction (B4: the mean
 embedding has norm 0.998 and texts from different prompts have cosine 0.996), so raw self-cosine is squeezed into
 0.986-0.998 and ranks sets by how close they lie to that direction rather than by how different they are from each
@@ -229,8 +237,23 @@ def _init_worker() -> None:
     faiss.omp_set_num_threads(1)
 
 
+def half_samples(rng: np.random.Generator, n: int, replicates: int) -> np.ndarray:
+    """`replicates` random halves of range(n), each drawn without replacement, as a (replicates, n // 2) array."""
+    size = max(1, n // 2)
+    return np.stack([np.sort(rng.choice(n, size=size, replace=False)) for _ in range(replicates)])
+
+
+def centre_replicates(table: np.ndarray) -> np.ndarray:
+    """Shift each row's replicates (columns 1:) so that their mean is the row's full-sample value (column 0)."""
+    centred = table.copy()
+    if centred.shape[1] > 1:
+        centred[:, 1:] += centred[:, :1] - centred[:, 1:].mean(axis=1, keepdims=True)
+    return centred
+
+
 def mauve_table(data: TaskData, samples: np.ndarray, workers: int) -> tuple[np.ndarray, np.ndarray]:
-    """MAUVE and MAUVE* as (points, 1 + replicates) arrays: column 0 on every prompt, then one per bootstrap sample."""
+    """MAUVE and MAUVE* as (points, 1 + replicates) arrays: column 0 on every prompt, then one per half-sample of
+    prompts (`samples`, see `half_samples`), centred on column 0."""
     _MAUVE_STATE.update(mauve=data.mauve, prompts=data.prompts, reference=data.reference, samples=samples)
     jobs = [(b, p) for b in range(-1, len(samples)) for p in range(len(data.points))]
     if workers > 1:
@@ -244,7 +267,7 @@ def mauve_table(data: TaskData, samples: np.ndarray, workers: int) -> tuple[np.n
     for replicate, point, value, value_star in results:
         mauve[point, replicate + 1] = value
         star[point, replicate + 1] = value_star
-    return mauve, star
+    return centre_replicates(mauve), centre_replicates(star)
 
 
 # Summaries --------------------------------------------------------------------------------------------------------
@@ -408,7 +431,8 @@ def summarize_task(
     boot = rng.integers(0, n, size=(samples, n))
     means = {m: v.mean(axis=1) for m, v in data.metrics.items()}
     boots = {m: v[:, boot].mean(axis=2) for m, v in data.metrics.items()}  # points x samples
-    mauve, mauve_star = mauve_table(data, boot[:mauve_samples], workers)
+    halves = half_samples(np.random.default_rng([seed, 1]), n, mauve_samples)
+    mauve, mauve_star = mauve_table(data, halves, workers)
     tables = {"mauve": mauve, "mauve_star": mauve_star}
 
     statistics = _front_statistics(data, means, boots, tables)
