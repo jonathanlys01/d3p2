@@ -65,3 +65,19 @@ def test_jina_encode_keeps_transformers5_compatibility():
 
     assert isinstance(embeddings, torch.Tensor)
     assert embeddings.shape == torch.Size([2, 8])
+
+
+def test_from_pretrained_keeps_the_checkpoint_weights(tmp_path):
+    # transformers 5 runs _init_weights after loading; in-place `.data` initializers overwrote every loaded weight.
+    torch.manual_seed(0)
+    model = JinaBertModel(tiny_jina_config())
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(torch.randn_like(parameter))
+    model.save_pretrained(tmp_path)
+
+    loaded = JinaBertModel.from_pretrained(tmp_path)
+
+    expected = model.state_dict()
+    for name, value in loaded.state_dict().items():
+        assert torch.equal(value, expected[name]), name
